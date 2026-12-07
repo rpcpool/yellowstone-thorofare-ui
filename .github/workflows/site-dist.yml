@@ -1,0 +1,77 @@
+name: site-dist
+
+# Builds master and pushes dist/ to site/ on the site-dist branch, one commit per build.
+# A deploy pins a site-dist commit, so the files it serves cannot change under it.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: site-dist
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs no project code, so the write token never meets build dependencies.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/site-dist/site
+      - name: Push the build to site-dist
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/site-dist"
+          export GIT_INDEX_FILE="$RUNNER_TEMP/site-dist.index"
+          git --work-tree="$out" add --all --force -- "$out"
+          tree=$(git write-tree)
+          parent=""
+          if git ls-remote --exit-code --heads origin site-dist >/dev/null; then
+            git fetch --quiet --depth=1 origin site-dist
+            parent=$(git rev-parse FETCH_HEAD)
+            if [ "$(git rev-parse "$parent^{tree}")" = "$tree" ]; then
+              echo "site-dist already has this build"
+              exit 0
+            fi
+          fi
+          # [CF-Pages-Skip] stops a Pages preview build of this branch.
+          commit=$(git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit-tree "$tree" ${parent:+-p "$parent"} -m "build: $SOURCE_SHA [CF-Pages-Skip]")
+          git push --quiet origin "$commit:refs/heads/site-dist"
+          echo "site-dist is now $commit"
